@@ -115,10 +115,10 @@ Status as of November 2026 · 4 candidate models
 
 | Model | Pass rate (graded) | Excluded | Spend, 240 tasks | Avg. turns |
 |---|---|---|---|---|
-| gpt-5.6-luna | **71.5%** (163/228) | 12 | not retained | — |
+| gpt-5.6-luna | **71.5%** (163/228) | 12 | **$1.65** | **9.8** |
 | gpt-6.1-sol | **70.5%** (160/227) | 13 | **$7.35** | **7.1** |
 | gpt-5.4-mini | 59.7% (132/221) | 19 | $14.73 | 14.6 |
-| gpt-5-nano | 43.1% (93/216) | 24 | not retained | — |
+| gpt-5-nano | 43.1% (93/216) | 24 | $1.50 | 15.0 |
 
 <p class="take">On the same 220 tasks, sol solved 29 that mini didn't; mini solved 6 that sol didn't.</p>
 
@@ -128,6 +128,8 @@ Status as of November 2026 · 4 candidate models
 
 - By list price, mini is **less than half** sol's price. In practice it cost **2× more** to run the same 240 tasks.
 - mini took **14.6 turns** per task vs. sol's 7.1, and produced ~**1.1M output tokens** vs. ~206K. Reasoning tokens bill as output.
+- Same at the low end: nano's list price is ¼–⅓ of luna's, yet it cost about the same ($1.50 vs. $1.65). It took 15.0 turns vs. 9.8 and produced ~5× the output tokens.
+- Per *passed* task: luna **$0.010**, nano $0.016, sol $0.046, mini $0.112.
 - Our pre-run estimate for mini ($3–6, scaled from sol by price ratio) was off by more than 2×.
 
 <p class="take">For agents, cost per task depends on behaviour, not price per token. Next step: use observed cost per task in the cost term.</p>
