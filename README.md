@@ -1,137 +1,195 @@
-# clustering-based-llm-router
+# Clustering-Based LLM Router
 
-An embedding-clustering based LLM router: embed a prompt, assign it to a K-means cluster fit over
-a coding-task corpus, and pick the model minimising `predicted_error + lambda * normalised_cost`
-using per-cluster error rates measured by calibration. Two parts, both pure Python:
+When a coding assistant gets a new request, which model should handle it? A cheaper model may be
+enough for one task, while a more expensive model may be worth using for another. This project
+recommends a model by finding similar coding tasks and looking at how each candidate performed on
+them. You can adjust how much the router weighs price when making that recommendation.
 
-1. **The offline pipeline** (`src/router/pipeline/`) — builds the corpus, embeds it, runs K-means,
-   and calibrates per-model per-cluster error rates.
-2. **The online runtime** (`src/router/runtime/`) — given one live prompt, embeds it, assigns it
-   to a cluster, and selects a model.
+The local demo takes a coding prompt and shows which model the router would pick, why it picked
+that model, and when the recommendation changes as price matters more. The runtime returns a
+recommendation. Calling the selected model is outside the runtime.
 
-## Prerequisites
+| If you want to… | Start here |
+|---|---|
+| Try a routing decision | [Run the demo](#run-the-demo), [UI guide](src/router/runtime/UI.md), or [runtime notebook](notebooks/runtime_demo.ipynb) |
+| Understand a recommendation | [How the router works](#how-the-router-works) and [worked scoring example](docs/flows/scoring-formula.md) |
+| Review what was measured | [Results and limitations](#results-and-limitations) and [overview deck](slides/router-overview/router-overview-slides.md) |
+| Rebuild or calibrate | [Running the pipeline](#running-the-pipeline) and [CLI reference](docs/flows/cli-reference.md) |
+| Find configs or data | [What is stored where](#what-is-stored-where) |
 
-**Hard requirements — needed for anything here, including just running the tests:**
+## Run the demo
 
-- **Python >= 3.11** (`pyproject.toml`'s `requires-python`).
-- **[uv](https://docs.astral.sh/uv/) >= 0.11.5** — this repo's build backend is pinned to
-  `uv_build>=0.11.5,<0.12.0` (`pyproject.toml`'s `[build-system]`); an older `uv` won't satisfy it.
-- **git**, to clone the repo.
-- Internet access and a few GB of free disk: `uv sync` downloads all Python dependencies
-  (including `torch`/`sentence-transformers`), and the pipeline itself downloads datasets from
-  Hugging Face on first use — the full corpus pull alone is a one-time ~4GB download (mostly
-  Multi-SWE-RL; see "What the pipeline does" below), cached under `~/.cache/huggingface/hub`.
-
-**Can be skipped initially** — none of this is needed to run `corpus` → `embed` →
-`build-artifact`, or to run the test suite. It's only needed once you get to
-`validate-graders`/`calibrate`:
-
-- **Node.js >= 22.19.0 + npm**, to install the
-  [Pi coding agent](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) CLI
-  (`npm install -g @earendil-works/pi-coding-agent`, engine requirement per its own
-  `package.json`) — see "Aligning `config/models.yaml` with the Pi coding agent" below.
-- **Docker** — required for `swe-smith`, `swe-gym`, and `multi-swe-rl` (its Go/JS/TS/Java/Rust
-  slices — C/C++ rows are corpus-only, not gradeable), all three `gradeable_sources` now enabled
-  in `config/calibration.yaml` (`bigcodebench`/`ds1000` alone don't need it — they're
-  self-contained). `docker info` must succeed on whichever host runs `validate-graders`/`calibrate`;
-  no further setup beyond a running daemon. SWE-smith images are large (~3.2-3.5GB measured) and
-  span ~128 repos; SWE-Gym images span its own 11 repos and vary more widely (moto ~2.9GB, pandas
-  ~6.5GB measured); Multi-SWE-RL images vary by repo/language too — `grading/dockerexec.py` keeps a
-  bounded LRU cache of the 15 most recently used images (~50GB ceiling, shared across all three
-  sources) rather than either accumulating every one ever pulled or re-pulling on every single
-  grading call; a `calibrate` run touching more than 15 distinct tasks will still see some
-  re-pulls once the cache rolls over. Budget real wall-clock time for this — a handful of tasks can
-  take 10+ minutes when images aren't already cached, a SWE-Gym task whose patch touches pandas'
-  build config can trigger a several-minute Cython rebuild on top of that (automatic, via the
-  image's own editable-install build backend — see `grading/swegym.py`'s module docstring), and a
-  large Multi-SWE-RL repo (Go/Rust) can take several minutes per grading call on its own (see
-  `grading/multiswerl.py`'s module docstring).
-- **Outbound access to github.com**, for the `pi` runner against swe-smith/swe-gym/multi-swe-rl:
-  `repo_context.py` clones each task's real repo (swe-smith's `swesmith/{owner}__{project}.{hash}`
-  mirror, swe-gym's own upstream repo at `base_commit`, or multi-swe-rl's own upstream repo — all
-  real, public GitHub repos — see "What the pipeline does" below) so the agent gets real repo
-  access instead of a bare paragraph. Bare clones are cached per repo under
-  `.cache/repo_context/clones/` (bounded LRU, same idea as the Docker image cache above); a
-  disposable `git worktree` per task is what the agent's tools actually see, removed again once
-  that task's `pi` call finishes.
-- **A GPU** — entirely optional. `torch` is pinned to the CPU-only wheel in this repo (see below);
-  a GPU only makes `embed` faster, and needs its own `torch` install to take advantage of.
+You need Git, Python 3.11 or newer (the checkout targets 3.11), and
+[uv](https://docs.astral.sh/uv/) 0.11.5 or newer. Allow internet access and disk space for the
+dependencies and first download of the embedding model. The demo uses the checked-in artifacts
+and runs on CPU without provider credentials, Docker, or a calibration run.
 
 ### Setup
 
 ```bash
-git clone https://github.com/hamad1safdar/clustering-based-llm-router.git
+git clone https://github.com/EmumbaOrg/clustering-based-llm-router.git
 cd clustering-based-llm-router
 uv sync
-uv run pytest -q   # sanity check — fully offline, should pass with no setup beyond `uv sync`
+uv run router runtime ui
 ```
-From here, see "Running the pipeline" below.
 
-## Design
+Open the URL printed after `router UI ready at`. The UI listens on localhost by default, and the
+first start loads the encoder. If the port is busy, pass `--port <free-port>` and open the new
+URL printed by the command.
 
-A standalone, Python-only project: the offline pipeline and a from-scratch Python runtime share one
-module (`src/router/common/`) for anything both sides must agree on, rather than two
-implementations kept in sync by hand — config loading, artifact schema validation, and
-nearest-centroid cluster assignment (`common/assign.py`, called from both `pipeline/visualize.py`
-and `runtime/decide.py`) are genuinely used on both sides today. The scoring formula
-(`common/scoring.py`) lives here for the same reason — it's meant to be shared with any future
-offline consumer that needs to replay a routing decision — even though `runtime/decide.py` is its
-only real caller right now.
+### Follow one decision
 
-## Runtime status
+1. Pick the Go HTTP handler example in the prompt menu and set λ to `0`. In the
+   checked-in snapshot it lands in cluster 10, and `gpt-6.1-sol` has the lowest score.
+2. Raise λ to `0.2`. The prompt stays in the same cluster, but the winner switches to
+   `gpt-5.6-luna` as the price penalty grows.
+3. Compare the cluster pass counts, predicted error, and price for each candidate. The chart
+   shows where candidate scores cross. A small gap to the next-nearest cluster means a
+   rewording could change the assignment.
 
-Deliberately **stateless** — no session, no escalation, no budget caps.
+![Router demo showing the prompt controls, selected model, and candidate score chart](slides/router-overview/img/router-ui.png)
+
+The default UI shows four GPT candidates. The command-line `decide` command uses the full
+configured runtime roster. Because the price scale is calculated across the active candidates,
+the two views can produce different scores for the same prompt and λ. The
+[UI guide](src/router/runtime/UI.md) has more example prompts and explains the output.
+
+## How the router works
+
+The offline pipeline learns which models did well on different kinds of coding tasks. The runtime
+uses those measurements to score a new prompt. Both share the embedding, cluster assignment, and
+artifact validation code in [`src/router/common/`](src/router/common/).
+
+```mermaid
+flowchart LR
+    A["Coding benchmark tasks"] --> B["Embed and group with K-means"]
+    B --> C["Cluster map"]
+    B --> D["Grade candidate models on sampled tasks"]
+    D --> E["Model error profiles"]
+    F["New coding prompt"] --> G["Embed and find nearest cluster"]
+    C --> G
+    G --> H["Score candidates using error and price"]
+    E --> H
+    H --> I["Recommended model and score table"]
+```
+
+### Offline calibration
+
+The pipeline collects prompts from five coding datasets, removes exact duplicates, and embeds
+each prompt as 768 numbers with `jinaai/jina-embeddings-v2-base-code`. K-means groups those
+vectors into clusters. The checked-in map has 24 clusters, each represented by its center vector,
+or centroid.
+
+Calibration samples gradeable tasks across the clusters, runs candidate models, and grades their
+outputs with dataset tests. It records overall and per-cluster counts and error estimates. For
+clusters with few graded tasks, calibration pulls the cluster estimate toward that model's
+overall error rate. The [architecture flows](docs/flows/README.md) trace each stage.
+
+### Runtime scoring
+
+The runtime embeds the incoming prompt the same way and finds the nearest centroid. For each
+candidate it looks up the cluster's smoothed error estimate. If the profile lacks cluster
+coverage, it uses the model's overall error estimate and logs a warning if that model wins.
+
+```text
+score = predicted error + λ × normalized price
+```
+
+The lowest score wins. At λ = 0, only predicted error matters. Higher λ penalizes higher list
+prices. The router sums each model's input and output list prices and scales the sums from 0 to 1
+across the active candidate set. Ties break alphabetically by model ID. See the
+[worked scoring example](docs/flows/scoring-formula.md) for the exact arithmetic.
+
+### Runtime commands
 
 ```bash
-uv run router runtime validate                      # check both artifacts, no embedding, no model download
-uv run router runtime decide --prompt "..." --lambda 0.05
+uv run router runtime validate
+uv run router runtime decide --prompt "Add a regression test for empty CSV input" --lambda 0.05 --json
 ```
 
-- `runtime/context.py` — `load_routing_context` loads both artifacts and hard-fails on ~13 rules
-  (schema/version/geometry, non-finite centroids, `profiles.cluster_map_id != cluster_map.artifact_id`,
-  the configured embedding model disagreeing with the artifact's, a candidate with no calibration
-  profile, a negative or non-finite lambda (zero is valid — `runtime validate` deliberately passes
-  `lambda_=0.0`), and more) before any decision is possible. A reproducibility
-  digest (`sha256` over lambda + both artifact ids + the candidate roster) is computed once here.
-- `runtime/decide.py` — `decide_from_vector` (pure: assign -> score -> select -> audit record) and
-  `decide` (adds the `common/embedding.embed_one` call). Logs a WARNING whenever the selection
-  falls back to a model's global error rate instead of the assigned cluster's.
-- `runtime/cli.py` — `router runtime validate` / `decide` (`--json` for machine-readable output on
-  `decide`).
+`validate` checks the artifact pair and reports coverage gaps without loading the encoder.
+`decide` returns the selected model, cluster and distances, every candidate's score, exclusions,
+artifact IDs, timings, and a digest of the routing configuration. That digest identifies the
+settings used for the decision. Each CLI invocation loads the encoder separately. The UI keeps
+it loaded and caches prompt embeddings while the server is running. See the
+[runtime validation rules](docs/flows/runtime-validation.md).
 
-**Verified two ways:**
-1. 29 pure tests against a hand-authored k=3/dim=4 fixture pair (`tests/runtime/fixtures/`),
-   covering every hard-fail rule and the full lambda-sweep scoring behaviour with zero
-   network/model access.
-2. **Live, against real pipeline-produced artifacts** — `validate` and `decide` both run
-   successfully against a real (if tiny, k=5) `cluster-map.json`/`model-profiles.json` pair with
-   the real embedding model and real calibrated candidates. Confirmed the lambda sweep actually
-   changes the selected model on real calibration numbers, not just fixture math.
+## Results and limitations
 
-One caveat this exposed: each `decide` **invocation** pays one cold encoder load (~13s) since the
-in-process cache in `common/embedding.py` doesn't survive across separate CLI processes. Nothing
-yet keeps the encoder warm *across* invocations (would need a long-lived process, e.g. a future
-HTTP service).
+### Calibration snapshot
+
+The [overview deck](slides/router-overview/router-overview-slides.md#results) summarizes the
+four default UI candidates. The pass-rate denominator contains graded tasks. Excluded outcomes
+are counted separately, including harness and dependency errors and grader timeouts. See the
+[grading outcome definitions](docs/flows/outcomes.md).
+
+| Model | Passed / graded | Pass rate | Excluded | Observed spend | Average turns |
+|---|---:|---:|---:|---:|---:|
+| `gpt-5.6-luna` | 163 / 228 | 71.5% | 12 | Unavailable | Unavailable |
+| `gpt-6.1-sol` | 160 / 227 | 70.5% | 13 | $7.35 | 7.1 |
+| `gpt-5.4-mini` | 132 / 221 | 59.7% | 19 | $14.73 | 14.6 |
+| `gpt-5-nano` | 93 / 216 | 43.1% | 24 | Unavailable | Unavailable |
+
+Among the 220 tasks with graded outcomes for both `sol` and `mini`, the deck reports 29 tasks
+only `sol` passed and 6 only `mini` passed. Although `mini` had lower list prices, it used more
+turns and output tokens and cost about twice as much over the 240-task run. The runtime still
+uses list price as its cost input.
+
+### What happens as λ increases
+
+In the deck's four-candidate sweep, `sol` wins 7 of 24 clusters at λ = 0 and 3 at λ = 0.10.
+At λ = 0.20, `luna` wins all 24. These counts show how the rule changes its recommendations
+for the checked-in profiles. See the [λ sweep](slides/router-overview/router-overview-slides.md#who-the-router-picks-as-λ-grows).
+
+### How to interpret the results
+
+- **In-sample comparison.** The deck reports 76% for routing at λ = 0 and about 72% for always
+  selecting `gpt-6.1-sol` in its in-sample comparison. The project has no held-out estimate of
+  the routing gain. The 70.5% in the table is `sol`'s overall graded calibration rate.
+- **Small, coding-focused samples.** The UI comparison typically has 7–10 graded tasks per
+  cluster. Small score gaps carry substantial uncertainty, and the benchmark mix limits what
+  the estimates can tell us about unfamiliar prompts or production traffic.
+- **Task overlap.** `sol` and `mini` used the same 240-task selection. The earlier `luna` and
+  `nano` runs used the same selection settings, but their task list is unavailable, so exact
+  overlap with the later runs is unverified. See the [UI guide caveats](src/router/runtime/UI.md#caveats).
+- **Available evidence.** [Model profiles](artifacts/model-profiles.json) contain aggregate
+  counts and error rates. The checked-in [per-task CSV](artifacts/calibration-details-2026-09-18-171643.csv)
+  covers the Gemma run. [Saved solution diffs](artifacts/solutions/) cover some `sol` and `mini`
+  tasks. The checkout has no complete task-by-task GPT logs.
+- **Runtime scope.** The project exposes a CLI and a local UI for individual routing decisions.
+  Agent integration, session state, escalation, and budget enforcement are outside the current runtime.
 
 ## Running the pipeline
 
-Assumes you've already done the one-time `uv sync` from "Prerequisites" above. `torch` is pinned
-to the CPU-only wheel there (see `pyproject.toml`'s `[tool.uv.sources]`) — PyPI's default `torch`
-pulls a full CUDA stack (multiple GB) that this pipeline doesn't need.
+### What you need for a rebuild
+
+| Workflow | Additional requirements |
+|---|---|
+| Build the corpus and clusters | Dataset downloads and disk space. The full corpus needs about 4 GB of one-time downloads, mostly Multi-SWE-RL. Hugging Face caches them under `~/.cache/huggingface/hub`. The project pins CPU-only PyTorch. A GPU is optional and needs a compatible PyTorch install. |
+| Validate graders | Docker for SWE-smith, SWE-Gym, and the supported Multi-SWE-RL languages. BigCodeBench and DS-1000 use self-contained graders. |
+| Calibrate with real models | The grader requirements plus Node.js 22.19 or newer, npm, the Pi coding agent, and configured provider credentials. Repository-backed tasks also need outbound GitHub access. See [Pi setup](#aligning-configmodelsyaml-with-the-pi-coding-agent). |
+
+Docker-based grading can consume tens of gigabytes and substantial wall-clock time. The
+Docker grader keeps the 15 most recently used images. SWE-smith images measured about
+3.2–3.5 GB each. Examples from SWE-Gym ranged from about 2.9 GB for moto to 6.5 GB for pandas.
+Larger tasks can take several minutes per grading call, especially when an image must be
+downloaded or a build step reruns.
+
+### Build the cluster map
+
+Run [setup](#setup) first. The sampled run caps each data source for a cheaper check. It biases the
+Multi-SWE-RL sample toward smaller repositories. Both build examples write to the default artifact
+paths, so use a separate checkout if you want to keep the shipped demo artifacts available.
+A rebuilt cluster map needs matching model profiles before the runtime will load the pair.
 
 ```bash
-# Recommended: dry run first. --sample caps EACH source at N rows, so it still exercises every
-# loader. CPU throughput for jina-embeddings-v2-base-code on this corpus is not yet benchmarked —
-# this is how you find out before committing to the full run. For multi-swe-rl specifically,
-# --sample reads the smallest file per language first, so a dry run costs megabytes, not the full
-# ~4GB — but that also means a capped multi-swe-rl sample is biased toward small repos, not random.
+# Sample up to 200 rows per source before deduplication.
 uv run router pipeline corpus --sample 200
 uv run router pipeline embed
 uv run router pipeline build-artifact
 
-# Full run
-uv run router pipeline corpus            # ~29,301 rows before dedup (~4GB one-time download for
-                                          # multi-swe-rl, cached under ~/.cache/huggingface/hub)
+# Full run, about 29,300 rows before deduplication.
+uv run router pipeline corpus
 uv run router pipeline embed
 uv run router pipeline build-artifact --k 24
 
@@ -139,64 +197,49 @@ uv run router pipeline build-artifact --k 24
 uv run router pipeline run-all --k 24
 ```
 
-Intermediate files (`corpus.jsonl`, `embeddings.npz`) are written to `.cache/` at the repo root —
-not `artifacts/`, since they're working files, not the final artifact.
+The sampled run exercises every loader and gives you a CPU throughput estimate before a full
+embedding pass. `embed --per-source-sample N` gives a source-balanced embedding sample. After
+building the map, `visualize-clusters` plots a 2D PCA projection of tasks and their centroids.
 
-Calibration, once `artifacts/cluster-map.json` exists:
+### Validate graders and calibrate
+
+Once `artifacts/cluster-map.json` exists, grade the reference and empty solutions first.
+Review the printed results for each enabled source before starting a paid run.
 
 ```bash
-# GATE — run this first. If reference isn't ~100% and null isn't ~0%, stop; nothing below means anything.
 uv run router pipeline validate-graders
-
-uv run router pipeline calibrate   # writes artifacts/model-profiles.json
 ```
 
-`calibrate` executes real model calls for every selected task against every non-control model in
-`config/models.yaml` — for a `runner: pi` entry that means a live `pi -p` subprocess per task, so
-whatever it points at must be reachable first — see "Aligning `config/models.yaml` with the Pi
-coding agent" below. `calibrate --tasks-file <pin> --model <id>` onboards one new model
-incrementally against an existing `model-profiles.json` instead of re-running every model from
-scratch; `select-verified-tasks --target N` builds a ground-truth-pre-verified pinned selection
-(slower — real grading calls up front — meant to be run occasionally, not routinely);
-`visualize-clusters` plots a 2D PCA sanity-check of where sampled tasks actually land against the
-real centroids; `embed --per-source-sample N` gives a source-balanced sample instead of `--sample`'s
-plain prefix cap. Full flag reference for every command: [docs/flows/cli-reference.md](docs/flows/cli-reference.md).
+When the reference solutions pass near 100% and empty solutions pass near 0% for each source,
+run calibration with configured model access. A full run sends each selected task to each
+configured model and writes a fresh `model-profiles.json`.
+
+```bash
+uv run router pipeline calibrate
+uv run router runtime validate
+```
+
+To calibrate one model, pass `--tasks-file <pin>` and `--model <id>` to `calibrate`. This grades
+the model on the exact pinned selection and merges its profile into the existing file.
+`select-verified-tasks --target N` creates a pin by grading the reference and empty solutions
+up front. See the [CLI reference](docs/flows/cli-reference.md) and
+[long-running calibration guide](docs/flows/running-calibration.md).
 
 ### Aligning `config/models.yaml` with the Pi coding agent
 
-Every `runner: pi` candidate is invoked through the
-[Pi coding agent](https://www.npmjs.com/package/@earendil-works/pi-coding-agent) CLI
-(`pi --provider <provider> --model <model_id> -p ...`, one subprocess per task — see
-`pipeline/calibration/runner.py`'s `run_pi`). This repo only *names* providers/models in
-`config/models.yaml`; it never manages credentials or talks to a model API directly, so each
-`provider`/`model_id` pair needs a matching entry in your own Pi provider config
-(`~/.pi/agent/models.json`, or `$PI_CODING_AGENT_DIR/models.json` if you've overridden that).
+Install the CLI with `npm install -g @earendil-works/pi-coding-agent`.
 
-Minimal example matching this repo's OpenAI candidates:
-
-```json
-{
-  "providers": {
-    "openai": {
-      "apiKey": "<your OpenAI API key>",
-      "models": [
-        {
-          "id": "gpt-5-nano",
-          "name": "GPT-5 Nano",
-          "contextWindow": 400000,
-          "maxTokens": 128000,
-          "cost": { "input": 0.05, "output": 0.40, "cacheRead": 0, "cacheWrite": 0 }
-        }
-      ]
-    }
-  }
-}
-```
+Calibration invokes the [Pi coding agent](https://www.npmjs.com/package/@earendil-works/pi-coding-agent)
+once per task for each `runner: pi` candidate. Pi resolves the `provider` and `model_id` from
+[`config/models.yaml`](config/models.yaml). Authenticate built-in providers through Pi. For a
+custom provider, define the matching provider and model in `~/.pi/agent/models.json` or in
+`$PI_CODING_AGENT_DIR/models.json` if you set a custom configuration directory. Keep credentials
+in Pi's local authentication setup and use the settings for the model and provider you intend to run.
 
 | `config/models.yaml` | Pi provider config | Note |
 |---|---|---|
-| `provider` | `providers.<name>` key | Must match exactly — `provider: openai` needs a `providers.openai` entry. |
-| `model_id` | `providers.<name>.models[].id` | Must match exactly — this is the `--model` value `run_pi` passes. |
+| `provider` | `providers.<name>` key for custom providers | Must match the provider name Pi recognizes. |
+| `model_id` | `providers.<name>.models[].id` for custom models | Must match the model ID Pi recognizes. |
 | `context_window` | `models[].contextWindow` | Informational on both sides; neither enforces it against the other. |
 | `max_tokens` | `models[].maxTokens` | Keep this in line with what a real completion for these prompts actually needs. |
 | `cost_input` / `cost_output` | `models[].cost.input` / `.output` | **Different units** — `config/models.yaml` is $ per 1k tokens, Pi's config is $ per 1M tokens; multiply by 1000 going from ours to theirs. |
@@ -254,18 +297,13 @@ at all — they're synthesized directly in `calibrate.py`, not run through `pi`.
 
 3. **`build-artifact`** — runs K-means at `config/clustering.yaml`'s `default_k` (override with
    `--k`), prints diagnostics (inertia, cluster-size spread), assembles `cluster-map.json`,
-   validates it against the schema, and writes it to `artifacts/` (git-ignored — outputs are
-   local-only for now, regenerable by re-running the pipeline).
+   validates it against the schema, and writes it to `artifacts/`.
 
 4. **`validate-graders`** — GATE, run before trusting anything downstream. Runs each gradeable
-   source's own reference (gold) solution and an empty (null) solution through its grader with no
-   model involved. Reference must score ~100% pass, null ~0% — this is what proves the grader
-   itself discriminates correct from incorrect code, independent of any model's actual ability. Any
-   shortfall should show up as `error_harness`/`error_timeout` in the printed outcome counts —
-   never as `fail`, which would mean the grader itself, not the (gold/empty) solution, is broken.
-   Repeatable `--source` narrows the gate to one or more sources at a time (e.g.
-   `--source swe-smith`), and the sample is drawn with `random.sample` rather than the first N
-   rows, so a source grouped by repo (like swe-smith's 128) doesn't always gate the same handful.
+   source's reference (gold) and empty (null) solutions through its grader without a model call.
+   A reference failure, a null pass, or an infrastructure error warrants investigation before
+   calibration. The command uses a seeded random sample per source. Repeat `--source` to narrow
+   the run to specific datasets.
 
 5. **`calibrate`** — selects tasks stratified across `cluster-map.json`'s clusters (from
    `config/calibration.yaml`'s gradeable sources), runs every model in `config/models.yaml`
@@ -291,69 +329,56 @@ the full pipeline cheaply, not to produce statistically confident error rates �
 backend split that lets the grader itself be proven correct independent of any model's actual
 coding ability.
 
-## Config and artifact schema
+## What is stored where
 
-`config/*.yaml` is human-authored input; `artifacts-schema/*.json` is a machine-checked contract on
-the pipeline's *output*. Different formats for a reason: YAML supports the inline comments a person
-editing config wants, while the artifacts are machine-generated and machine-consumed (by the
-runtime), so they get a real JSON Schema (Draft 2020-12, validated via
-`jsonschema.Draft202012Validator`) that both sides fail loudly against instead of silently drifting.
+| Data | Location | What it is used for |
+|---|---|---|
+| Cluster centers and embedding settings | [`artifacts/cluster-map.json`](artifacts/cluster-map.json) | Assigns a prompt to one of the 24 shipped clusters. |
+| Overall and per-cluster model statistics | [`artifacts/model-profiles.json`](artifacts/model-profiles.json) | Supplies counts and smoothed error rates for scoring. |
+| Corpus task assignments | [`artifacts/task-cluster-map.json`](artifacts/task-cluster-map.json) | Connects calibration tasks to clusters and provides the source mix shown in the UI. |
+| Ground-truth checks | [`artifacts/ground-truth-registry.json`](artifacts/ground-truth-registry.json) | Caches reference and empty-solution checks for task selection. |
+| Calibration records | [`artifacts/`](artifacts/) | Contains a pinned task list, the Gemma per-task CSV, and selected solution diffs. |
+| Downloaded dependencies and generated intermediates | Environment and caches | `uv` installs dependencies into `.venv/`. The pipeline writes `corpus.jsonl` and `embeddings.npz` to `.cache/`. Hugging Face uses its own cache for downloaded models and datasets. |
+| Provider credentials | Pi's local configuration | Used for paid calibration. The demo uses the checked-in profiles. |
 
-| Config file | Purpose |
+Git tracks the artifact paths explicitly allowed by [`.gitignore`](.gitignore).
+`artifacts/archive/` holds local superseded runs when present.
+
+### Configuration and compatibility
+
+| Configuration | What it controls |
 |---|---|
-| `embedding.yaml` | Embedding model, dimensionality, normalization/distance, and the text preprocessing rule — copied verbatim into `cluster-map.json`'s `embedding` block so the artifact is self-describing. |
-| `clustering.yaml` | K-means run config: candidate `k` values, the default to promote, seed, `n_init`. |
-| `models.yaml` | The candidate model roster (id, provider, cost, context window, max tokens). |
+| [`config/embedding.yaml`](config/embedding.yaml) | Encoder, vector dimensions, L2 normalization, Euclidean distance, and prompt preprocessing. The build records the settings in the cluster map for the runtime. |
+| [`config/clustering.yaml`](config/clustering.yaml) | Default cluster count, random seed, and K-means restarts. |
+| [`config/calibration.yaml`](config/calibration.yaml) | Gradeable sources, tasks per cluster, source mix, timeouts, and smoothing weight. |
+| [`config/models.yaml`](config/models.yaml) | Model roster, runner, provider, prices, and model settings. |
 
-`models.yaml` is the single source of truth for the candidate roster — both
-`pipeline/calibration/` and `runtime/` read the same file, and the runtime hard-fails at startup if
-a configured candidate has no calibration profile (see "Runtime status" above), so repricing or
-swapping a model here and forgetting to recalibrate is a loud failure, not silent drift.
+The runtime requires the profiles' `cluster_map_id` to match the map's `artifact_id` and
+requires a profile for each active candidate. Changing list prices changes scoring immediately.
+Adding a candidate requires a profile. Rebuilding the cluster map requires profiles calibrated for
+that map.
 
-Schema validation catches structure (missing fields, wrong types, `additionalProperties: false`)
-but can't express cross-field invariants, so those are checked separately in code at write time:
+The [artifact schemas](artifacts-schema/) check the shape of the JSON. Additional validation
+checks centroid dimensions and finite values, zero-based cluster IDs, embedding compatibility,
+and consistent task totals. See the [configuration map](docs/flows/config-map.md) and
+[runtime validation rules](docs/flows/runtime-validation.md).
 
-- `cluster-map.json` (`pipeline/clustering/cluster_map.py`): every centroid's length equals
-  `embedding.dimensions`; `clusters.length` equals `kmeans.k`; cluster ids are contiguous `0..k-1`
-  ascending; every centroid value is finite.
-- `model-profiles.json` (`pipeline/calibration/profiles.py`): `cluster_map_id` equals the
-  referenced cluster map's `artifact_id` (this is the linkage that makes cluster id 7 mean the same
-  thing in both files — a mismatch would silently permute the error table); every cluster key falls
-  within `0..cluster_count-1`; `number_succeeded + number_failed == number_of_tasks`.
+## Logging and troubleshooting
 
-Any future consumer of these artifacts must re-check these invariants itself — passing schema
-validation alone doesn't guarantee them.
+Pipeline commands log to stderr at `INFO` by default. Use `--log-level DEBUG` for more detail
+and `--log-file` to append logs to disk. Calibration debug logs can include expected and
+generated solutions.
 
-## Logging
-
-Every `router pipeline` command logs progress through Python's stdlib `logging` — not `print`, not
-ad-hoc output. Configured once per invocation by `router pipeline`'s Typer callback (`--log-level`,
-default `INFO`; `--log-file`). `router runtime` (`decide`/`validate`) has no such callback and no
-log-level/log-file flags — its output is the plain `typer.echo` text (or `--json`) shown in
-"Running the pipeline" above, not the `logging` module.
-
-Deliberately plain — one console handler (`stderr`), one readable line per call, no structured
-fields: `logger.info("loaded 1140 rows from bigcodebench")`. Call sites inline any detail worth
-keeping directly into the message string rather than attaching it as a separate field, so there's
-nothing to configure or look up beyond reading the line itself.
-
-A log **file** is opt-in via `--log-file <path>` (appended to, not overwritten, so re-running a
-command doesn't erase an earlier run) — useful for `calibrate`, which can run long enough that you
-want a persistent record to grep through afterward rather than relying on terminal scrollback:
 ```bash
 uv run router pipeline --log-level DEBUG --log-file calibrate.log calibrate
 ```
-With `--log-level DEBUG`, `calibrate` also logs the expected vs. actual solution for every
-`runner: pi` task (`calibrate.py`'s `run_and_grade`) — useful for seeing exactly what a model
-produced when a task unexpectedly failed.
 
-Level guidance applied consistently across the pipeline: **INFO** for stage boundaries and
-per-item progress (the bulk of it — per-source/per-k/per-task, including a running progress
-fraction for the loop that runs one real model/grading call per task — `calibrate_model`, via the
-shared `run_and_grade` dispatcher and `runner.py`'s `run_pi`); **WARNING** for excluded grading outcomes
-(`error_missing_dep`/`error_timeout`/`error_harness`) and a timed-out `pi` call — an environment
-problem worth surfacing the moment it happens, not just in the final aggregate dict; **ERROR** for
-hard failures (schema validation, a missing `pi` binary).
+| What you see | What to check |
+|---|---|
+| UI port is already in use | Pass `--port <free-port>` and open the URL printed at startup. |
+| Runtime rejects the artifacts | Run `uv run router runtime validate` and check that the map and profiles belong to the same calibration setup. |
+| Runtime reports a coverage gap | The candidate's overall error rate will be used for that cluster. |
+| Grading excludes tasks | Check source dependencies, Docker availability for repository-backed graders, timeouts, and the printed outcome counts. |
 
 ## Project layout
 
@@ -367,21 +392,26 @@ src/router/
     embedding.py        # text preprocessing + sentence-transformers encoding (batch or single-query)
     artifacts.py        # shared JSON Schema validation + write helpers for pipeline output
     logging_config.py   # logging setup
-  pipeline/          # the offline pipeline — see "What the pipeline does" above
+  pipeline/          # offline corpus, embedding, clustering, and calibration
     cli.py              # the `router pipeline` command group
     corpus.py           # dataset loading: tagging, exact dedup
     visualize.py        # 2D PCA cluster-visualization plot
     clustering/           # K-means + cluster-map.json assembly
     calibration/           # task selection -> grade -> smoothed rates -> model-profiles.json
       grading/               # one grader per data source
-  runtime/           # the online routing runtime — see "Runtime status" above
-    cli.py              # the `router runtime` command group: validate, decide
+  runtime/           # prompt routing and the local web demo
+    cli.py              # runtime commands: validate, decide, ui
     context.py           # loads + hard-validates both artifacts -> RoutingContext
-    decide.py            # decide_from_vector / decide -> RoutingDecision
+    decide.py            # builds the routing decision and score table
+    ui.py, ui.html       # local demo server and page
 config/              # human-edited YAML: embedding/clustering/calibration/model-roster config
 artifacts-schema/    # versioned JSON Schema for cluster-map.json / model-profiles.json
-artifacts/           # pipeline output (git-ignored, regenerable)
-tests/               # mirrors src/router/'s common/pipeline/runtime split
+artifacts/           # shipped runtime artifacts and selected calibration records
+tests/               # common, pipeline, calibration, and runtime tests
+docs/flows/          # architecture, configuration, scoring, and CLI reference
+tutorials/           # dataset and grader walkthroughs
+notebooks/           # runtime decision examples
+slides/              # overview deck and figures
 ```
 
 ## Tests
