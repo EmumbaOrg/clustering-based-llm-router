@@ -8,6 +8,7 @@ file/function that implements it.
 These are intentionally high-level — several boxes hide real decision logic with their own
 dedicated page:
 
+- [prompt-classification.md](prompt-classification.md) — how a prompt is embedded and assigned to one of the 24 clusters
 - [outcomes.md](outcomes.md) — what's included vs. excluded from the final artifacts
 - [scoring-formula.md](scoring-formula.md) — the routing score, worked out with real numbers
 - [task-selection.md](task-selection.md) — stratified/category-mix task selection
