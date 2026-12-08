@@ -125,10 +125,10 @@ are counted separately, including harness and dependency errors and grader timeo
 
 | Model | Passed / graded | Pass rate | Excluded | Observed spend | Average turns |
 |---|---:|---:|---:|---:|---:|
-| `gpt-5.6-luna` | 163 / 228 | 71.5% | 12 | Unavailable | Unavailable |
+| `gpt-5.6-luna` | 163 / 228 | 71.5% | 12 | $1.65 | 9.8 |
 | `gpt-6.1-sol` | 160 / 227 | 70.5% | 13 | $7.35 | 7.1 |
 | `gpt-5.4-mini` | 132 / 221 | 59.7% | 19 | $14.73 | 14.6 |
-| `gpt-5-nano` | 93 / 216 | 43.1% | 24 | Unavailable | Unavailable |
+| `gpt-5-nano` | 93 / 216 | 43.1% | 24 | $1.50 | 15.0 |
 
 Among the 220 tasks with graded outcomes for both `sol` and `mini`, the deck reports 29 tasks
 only `sol` passed and 6 only `mini` passed. Although `mini` had lower list prices, it used more
